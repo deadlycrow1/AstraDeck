@@ -22,6 +22,8 @@ import android.view.Display
 import android.view.KeyEvent
 import androidx.documentfile.provider.DocumentFile
 import com.astradeck.thor.BottomDeckActivity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -36,6 +38,7 @@ enum class NovaMood { SERENE, HYPER_GAMING, THERMAL_ALERT, SCRAPE_GUARD, VAULT_C
 data class HotkeyBinding(val action: String, val combo: String)
 data class AppProfile(val id: String, val displayName: String, val category: String, val packageNames: List<String>, val defaultSaveHint: String, val hotkeys: List<HotkeyBinding>, val proTip: String)
 data class ThorTelemetry(val batteryPercent: Int, val batteryTempC: Float, val isCharging: Boolean, val internalFreeGb: Float, val freeRamGb: Float, val hasSecondaryDisplay: Boolean, val secondaryResolution: String)
+data class LiveRadarState(val telemetry: ThorTelemetry, val topPackage: String?, val isDndActive: Boolean, val lastBackupTs: Long)
 data class GameNativeNote(val id: String, val gameTitle: String, val store: String, val protonOrWine: String, val driver: String, val fpsAndSettings: String, val notes: String, val updatedAt: Long)
 data class MissionItem(val id: String, val gameName: String, val task: String, val completed: Boolean)
 data class VaultFolderEntry(val uriString: String, val label: String, val subPath: String? = null)
@@ -44,6 +47,12 @@ data class StorageHogItem(val name: String, val sizeBytes: Long, val isDirectory
 data class CocoonAuditFinding(val folderName: String, val issue: String, val suggestedFix: String, val canAutoRenameTo: String? = null)
 data class JunkFileFinding(val fileName: String, val uriString: String, val sizeBytes: Long, val reason: String)
 data class SessionLogEntry(val appName: String, val durationMinutes: Int, val peakTempC: Float, val timestamp: Long)
+
+object AstraLiveBus {
+    private val _state = MutableStateFlow<LiveRadarState?>(null)
+    val state: StateFlow<LiveRadarState?> = _state
+    fun publish(s: LiveRadarState) { _state.value = s }
+}
 
 object AppRegistry {
     val launcherPackages = setOf("rip.moth.cocoonshell", "com.android.launcher3", "com.odin.launcher", "com.magneticchen.daijishou", "org.es_de.frontend", "com.jarngreipr.launcher")
@@ -59,7 +68,7 @@ object AppRegistry {
             "Pin AstraDeck's Cosmic Orb Widget to Cocoon for 1-tap Bottom OLED launch."),
         AppProfile("retroarch", "RetroArch", "Multi-System", listOf("com.retroarch", "com.retroarch.aarch64"), "/RetroArch/saves & states",
             listOf(HotkeyBinding("Quick Menu", "L3 + R3 / Select+X"), HotkeyBinding("Save / Load", "Hotkey + R1 / L1"), HotkeyBinding("Fast Forward", "Hotkey + R2")),
-            "Use System -> Auto-Find Saves on /RetroArch to track saves & states together."),
+            "Use System -> Vault -> Auto-Find Saves on /RetroArch."),
         AppProfile("azahar", "Azahar (3DS)", "Nintendo 3DS", listOf("io.github.lime3ds.android", "org.azahar_emu.azahar"), "Azahar / sdmc/Nintendo 3DS",
             listOf(HotkeyBinding("Swap Screens", "Mapped Trigger"), HotkeyBinding("Quick Save", "Pause -> Save State")),
             "Autopilot yields the bottom OLED so 3DS touch gameplay stays clear."),
@@ -71,7 +80,7 @@ object AppRegistry {
             "Use Vulkan + Turnip on heavy Wii titles if OpenGL stutters."),
         AppProfile("armsx2", "ARMSX2 / NetherSX2 (PS2)", "PlayStation 2", listOf("com.armsx2", "come.nanodata.armsx2", "xyz.aethersx2.android"), "memcards/ in PS2 folder",
             listOf(HotkeyBinding("Pause Menu", "Back Button"), HotkeyBinding("Fast Forward", "Mapped L3 / R3")),
-            "Tap Save Snapshot before updating ARMSX2 Nightly builds."),
+            "Autopilot auto-snapshots saves before Obtainium/Store updates."),
         AppProfile("cemu", "Cemu / WatermelonU", "Wii U", listOf("info.cemu.Cemu", "info.cemu.cemu", "info.cemu.cemu.watermelonu"), "mlc01/usr/save/",
             listOf(HotkeyBinding("GamePad Toggle", "Mapped Tab"), HotkeyBinding("Graphics Packs", "Long-press -> Edit")),
             "Autopilot yields the bottom screen cleanly for Wii U GamePad layouts."),
@@ -119,6 +128,8 @@ class AstraPrefs(context: Context) {
     fun setScrapeGuardAutoEnabled(v: Boolean) = prefs.edit().putBoolean("scrape_guard_auto", v).apply()
     fun isNightlySweepEnabled() = prefs.getBoolean("nightly_sweep", true)
     fun setNightlySweepEnabled(v: Boolean) = prefs.edit().putBoolean("nightly_sweep", v).apply()
+    fun isEcoDeckMode() = prefs.getBoolean("eco_deck_mode", false)
+    fun setEcoDeckMode(v: Boolean) = prefs.edit().putBoolean("eco_deck_mode", v).apply()
     fun getAutoOledShieldSeconds() = prefs.getInt("auto_oled_seconds", 90)
     fun setAutoOledShieldSeconds(s: Int) = prefs.edit().putInt("auto_oled_seconds", s).apply()
     fun getChargeAlertPercent() = prefs.getInt("charge_alert_pct", 85)
@@ -214,6 +225,7 @@ object ThorSystemBridge {
         context.startActivity(i, ActivityOptions.makeBasic().apply { launchDisplayId = id }.toBundle()); return true
     }
     fun isPackageInstalled(context: Context, pkg: String) = context.packageManager.getLaunchIntentForPackage(pkg) != null
+    fun isScreenOn(context: Context) = context.getSystemService(PowerManager::class.java).isInteractive
     fun hasUsageAccess(context: Context) = context.getSystemService(AppOpsManager::class.java).unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName) == AppOpsManager.MODE_ALLOWED
     fun openUsageAccessSettings(context: Context) { context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     fun canDrawOverlays(context: Context) = Settings.canDrawOverlays(context)
@@ -226,12 +238,13 @@ object ThorSystemBridge {
         val t = if (on) NotificationManager.INTERRUPTION_FILTER_PRIORITY else NotificationManager.INTERRUPTION_FILTER_ALL
         if (nm.currentInterruptionFilter != t) runCatching { nm.setInterruptionFilter(t) }
     }
-    fun detectForegroundPackage(context: Context): String? {
+    fun detectForegroundPackageFast(context: Context, cachedLast: String?): String? {
         if (!hasUsageAccess(context)) return null
         val usm = context.getSystemService(UsageStatsManager::class.java); val now = System.currentTimeMillis()
-        val evs = usm.queryEvents(now - 60_000L, now); val ev = UsageEvents.Event(); var latest: String? = null
+        val evs = usm.queryEvents(now - 15_000L, now); val ev = UsageEvents.Event(); var latest: String? = null
         while (evs.hasNextEvent()) { evs.getNextEvent(ev); if (ev.eventType == UsageEvents.Event.ACTIVITY_RESUMED && ev.packageName != context.packageName) latest = ev.packageName }
         if (latest != null) return latest
+        if (cachedLast != null) return cachedLast
         return usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 6 * 3600_000L, now)?.filter { it.packageName != context.packageName && it.lastTimeUsed > 0L }?.maxByOrNull { it.lastTimeUsed }?.packageName
     }
     fun readTelemetry(context: Context): ThorTelemetry {
@@ -265,22 +278,20 @@ object WakeLockScrapeGuard {
 
 object VaultEngine {
     private val saveKeys = setOf("saves", "save", "states", "savestates", "memcards", "savedata", "ppsspp_state", "gc", "wii")
+    private val skipExts = setOf("tmp", "part", "crdownload", "nomedia")
     fun autoDiscoverSaveFolders(context: Context, parentUri: String): List<VaultFolderEntry> {
         val root = DocumentFile.fromTreeUri(context, Uri.parse(parentUri)) ?: return emptyList()
         val rn = root.name ?: "Root"; val out = mutableListOf<VaultFolderEntry>()
         root.listFiles().filter { it.isDirectory }.forEach { c ->
             val cn = c.name ?: return@forEach
             if (cn.lowercase() in saveKeys) out += VaultFolderEntry(parentUri, "$rn/$cn", cn)
-            else c.listFiles().filter { it.isDirectory }.forEach { g ->
-                val gn = g.name ?: return@forEach; if (gn.lowercase() in saveKeys) out += VaultFolderEntry(parentUri, "$cn/$gn", "$cn/$gn")
-            }
+            else c.listFiles().filter { it.isDirectory }.forEach { g -> val gn = g.name ?: return@forEach; if (gn.lowercase() in saveKeys) out += VaultFolderEntry(parentUri, "$cn/$gn", "$cn/$gn") }
         }
         return out.ifEmpty { listOf(VaultFolderEntry(parentUri, rn, null)) }
     }
     private fun resolveEntry(context: Context, e: VaultFolderEntry): DocumentFile? {
         var n = DocumentFile.fromTreeUri(context, Uri.parse(e.uriString)) ?: return null
-        e.subPath?.takeIf { it.isNotBlank() }?.split("/")?.forEach { p -> n = n.findFile(p) ?: return null }
-        return n
+        e.subPath?.takeIf { it.isNotBlank() }?.split("/")?.forEach { p -> n = n.findFile(p) ?: return null }; return n
     }
     fun hasSavesChangedSince(context: Context, sources: List<VaultFolderEntry>, sinceMs: Long) =
         sinceMs <= 0L || sources.any { val r = resolveEntry(context, it); r != null && newestMod(r, 0) > sinceMs }
@@ -293,16 +304,16 @@ object VaultEngine {
         val zipName = "AstraVault_${tag.replace(Regex("[^A-Za-z0-9_-]"), "_")}_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.zip"
         val outDoc = dest.createFile("application/zip", zipName) ?: error("Cannot create ZIP.")
         val os = context.contentResolver.openOutputStream(outDoc.uri) ?: error("Cannot open stream.")
-        ZipOutputStream(BufferedOutputStream(os)).use { zos ->
+        ZipOutputStream(BufferedOutputStream(os, 65536)).use { zos ->
             sources.forEach { src -> resolveEntry(context, src)?.takeIf { it.exists() }?.let { zipRec(context, it, src.label.replace(Regex("[^A-Za-z0-9._-]"), "_"), zos) } }
         }
         VaultBackupRecord(zipName, outDoc.uri.toString(), System.currentTimeMillis(), outDoc.length())
     }
     private fun zipRec(context: Context, n: DocumentFile, path: String, zos: ZipOutputStream) {
         if (n.isDirectory) n.listFiles().forEach { c -> c.name?.let { zipRec(context, c, "$path/$it", zos) } }
-        else if (n.isFile) runCatching {
+        else if (n.isFile && n.name?.substringAfterLast('.', "")?.lowercase() !in skipExts) runCatching {
             context.contentResolver.openInputStream(n.uri)?.use { inp ->
-                zos.putNextEntry(ZipEntry(path)); try { BufferedInputStream(inp).copyTo(zos, 16384) } finally { runCatching { zos.closeEntry() } }
+                zos.putNextEntry(ZipEntry(path)); try { BufferedInputStream(inp, 65536).copyTo(zos, 65536) } finally { runCatching { zos.closeEntry() } }
             }
         }
     }
@@ -321,8 +332,7 @@ object VaultEngine {
         return r.listFiles().map { StorageHogItem(it.name ?: "?", compSize(it, 0), it.isDirectory) }.sortedByDescending { it.sizeBytes }.take(limit)
     }
     private fun compSize(d: DocumentFile, depth: Int): Long = when {
-        d.isFile -> d.length(); !d.isDirectory || depth > 3 -> 0L
-        else -> d.listFiles().sumOf { compSize(it, depth + 1) }
+        d.isFile -> d.length(); !d.isDirectory || depth > 3 -> 0L; else -> d.listFiles().sumOf { compSize(it, depth + 1) }
     }
     fun writeSteamAppIdAndStub(context: Context, uri: String, appId: String, title: String): Result<String> = runCatching {
         val dir = DocumentFile.fromTreeUri(context, Uri.parse(uri)) ?: error("Folder unavailable.")
@@ -379,12 +389,16 @@ object CocoonPlatformDoctor {
         val root = DocumentFile.fromTreeUri(context, Uri.parse(uri)) ?: return 0; var c = 0
         root.listFiles().filter { it.isDirectory }.forEach { pd ->
             pd.listFiles().filter { it.isDirectory && it.name?.lowercase() in mediaDirs }.forEach { md ->
-                if (md.findFile(".nomedia") == null) {
-                    val d = runCatching { md.createFile("*/*", ".nomedia") }.getOrNull()
-                    if (d != null) { if (d.name != ".nomedia") runCatching { d.renameTo(".nomedia") }; c++ }
-                }
+                if (md.findFile(".nomedia") == null) { val d = runCatching { md.createFile("*/*", ".nomedia") }.getOrNull(); if (d != null) { if (d.name != ".nomedia") runCatching { d.renameTo(".nomedia") }; c++ } }
             }
         }; return c
+    }
+    fun runOneTapOptimizeAll(context: Context, romsUri: String): Pair<List<CocoonAuditFinding>, String> {
+        val audits = auditRomsRoot(context, romsUri)
+        val nomedia = protectMediaWithNoMedia(context, romsUri)
+        val junk = CosmicSweepCleaner.scanJunk(context, romsUri)
+        val swept = if (junk.isNotEmpty()) CosmicSweepCleaner.deleteItems(context, junk) else 0
+        return audits to "✦ Optimized! Hid $nomedia art folder(s), swept $swept junk file(s), ${audits.size} folder note(s)."
     }
     fun autoRenameFolder(context: Context, rootUri: String, old: String, newName: String) =
         runCatching { DocumentFile.fromTreeUri(context, Uri.parse(rootUri))?.findFile(old)?.renameTo(newName) == true }.getOrDefault(false)
